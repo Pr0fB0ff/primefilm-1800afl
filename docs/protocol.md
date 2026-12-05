@@ -225,6 +225,9 @@ Only these writes differ from the sequence above:
 | 300 dpi proof, 8-bit grey | 41 | 07 | 12 + channel | 06 | E7 | 02 | 01 | 80 | 0F | 448 + (below) | |
 
 - "Channel" in front end register 3 is `channel << 6`: 0x12 red, 0x52 green, 0x92 blue. Also write it to `BF` (0, 1 or 2).
+  The driver reads green by default since 0.2.9 (red before; `pf1800_scan.py --channel red` reads red). On a test target (ch2), at gains that
+  brought each colour's open light to the same level, green was as sharp as red with about 15 % more signal to noise
+  (open light 1.15 times red's at gain 0); blue was noisier at the dense end and less steady along the travel.
 - `C8` is always `BB + 1`. A line takes `1 + BB` base periods.
 - Grey needs both halves: the front end in mono mode (`01=07`) makes it convert one colour, and bit 7 of 0x90 makes the
   controller send one sample per pixel. Mono reads about a third of the level of colour at the same gain, so grey needs more
@@ -315,6 +318,12 @@ Colour film needs its own gains: these are chosen for black-and-white film and f
 Relative level by gain code, 16-bit mono: 0: 1.0, 2: 2.06, 4: 2.9, 8: 4.5, 15: 6.3. At gain 15 the offset moves the black level about
 165 counts per code, and at the fixed offsets the black level sat at or below 0 and drifted down along a roll. Choosing the
 offset for a black level around 6000 and subtracting it from the frame stops the negative's densest parts from reading 0.
+The gain table and the response curve were measured in red, and again in green (gg1, gl4): green's gain table is red's
+within 2 %, and its response bends at a lower level (the same curve with its constant 0.895 times red's). On negatives
+(gs1) green frames read about 1.2 times what the red alignment scan predicts with red's factor, so the driver predicts
+green frames with its own (1.16, the worst case), and autofocus in green peaks where green is sharpest. In mono green or blue the black level follows the code when all
+three offset registers carry it (green about 170 counts per code at gain 2, blue's default offset 200 leaves it at 0 at
+gain 2); which single register the front end takes in those colours has not been tested.
 
 ### Reading without the motor
 

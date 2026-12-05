@@ -11,9 +11,12 @@
   python3 pf1800_scan.py out/slide --rgb            # read R, G and B and save their mean (the slower path)
   python3 pf1800_scan.py out/slide --colour         # read R, G and B and save them as an RGB TIFF (experimental)
 
-Output is greyscale by default (black and white film): the scanner reads the red channel alone at 16 bits (the front
+Output is greyscale by default (black and white film): the scanner reads the green channel alone at 16 bits (the front
 end in mono mode), so an 1800-line scan streams in about 18 s instead of 37 s. The gain for that is picked from a reading
 of open light first (one to four short scans of the lit calibration window, about 4 s each); --gains sets it instead.
+--channel red (or blue) reads that colour instead, for the frames, open light, the black offset and the focus score
+(the alignment reads red whatever this is); red's and green's levels are measured, blue's are red's. Green is the
+default since 0.2.9: about 15 % more signal to noise than red at the same sharpness.
 --rgb reads R, G and B at 16 bits and saves their mean, as before; --depth 8 implies --rgb, and its levels clip green and
 blue on negatives. --colour reads as --rgb does but keeps the three channels (RGB TIFF and preview), at the default
 front-end levels unless --gains: no gain is picked for colour film yet, and nothing is done about a colour negative's
@@ -43,9 +46,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from pf1800 import (ALIGN_SCAN, BLACK_TARGET, CAL_DARK_AT, CAL_LINES, DEFAULT_LEVELS, FRAME_SCAN, LINE_PERIOD, LONG_LINE,
-                    PF1800, RESCAN_LOSS, Cancelled, EndOfFilm, Frame, ScannerError, align_plane, falloff_gain, frame_columns,
-                    grey_gain_factor, is_empty_gate, is_leader, is_open_light, line_exposure, png_bytes, stretch, tiff_bytes)
+from pf1800 import (ALIGN_SCAN, BLACK_TARGET, CAL_DARK_AT, CAL_LINES, CHANNEL_NAMES, FRAME_SCAN,
+                    GREY_CHANNEL, LINE_PERIOD, LONG_LINE, MEASURED_CHANNELS, PF1800, RESCAN_LOSS, Cancelled, EndOfFilm, Frame,
+                    ScannerError, align_plane, channel_offsets, falloff_gain, frame_columns, grey_gain_factor, is_empty_gate, is_leader, is_open_light, line_exposure, png_bytes, stretch, tiff_bytes)
 
 # Autofocus sweep (start, step, count, in lens units from home) for a strip: the feeder holds a strip near focus at +0 to
 # +3 (a slide's emulsion is at +40, so it keeps autofocus()'s full 0 to 75), so 0 to 15 is usually enough and follows curl.
@@ -114,6 +117,8 @@ class ScanOptions:
     settle: bool = True  # grey: warm the lamp until its open light is steady (pf1800.LAMP_SETTLE), `warmup` at least
     linear: bool = True  # grey at 1800 dpi, no flat-field: undo the response's bend at high levels (pf1800.RESPONSE_K,
     # Frame.linear), and pick a strip's or proof's gain for the lifted level
+    channel: int = GREY_CHANNEL  # grey: the colour the frames, open light, the black offset and the focus score read (0 red,
+    # 1 green, 2 blue; pf1800.PF1800.channel); the alignment scan reads red whatever this is
 
     @property
     def step(self):
@@ -129,6 +134,10 @@ class ScanOptions:
             raise ValueError("a 300 dpi or proof scan needs a grey scan (no rgb or colour)")
         if self.rgb and self.colour:
             raise ValueError("rgb (the mean of R, G and B) and colour (all three kept) exclude each other")
+        if self.channel not in (0, 1, 2):
+            raise ValueError("channel is 0 (red), 1 (green) or 2 (blue)")
+        if self.channel != GREY_CHANNEL and not self.grey:
+            raise ValueError("a channel is for grey scans (not rgb, colour or 8 bits)")
         if self.proof and not self.strip:
             raise ValueError("proof is for strips")
         if self.proof and self.gains is not None:
@@ -146,17 +155,18 @@ MONITOR_REST = (0, 0.5, 1, 2, 4, 8)  # --monitor-rest: minutes after the lamp is
 
 def monitor_reading(scanner):
     """The scanner's state for --monitor (probe55's reading): open light in the lit calibration window in 16-bit mono red,
-    green and blue at gain 0 (99.5th percentile of CAL_LINES lines), and the dark carriage body in red at gain 15 and
-    offset 160 (median). Returns the four levels and each one's column means ({"R", "G", "B", "dark"}, see
-    pf1800.frame_columns()); zeros and no columns in a dry run."""
+    green and blue at gain 0 (99.5th percentile of CAL_LINES lines), and the dark carriage body at gain 15 and offset
+    160 (median) in the colour the scanner's grey scans read (PF1800.channel). Returns the four levels and each one's
+    column means ({"R", "G", "B", "dark"}, see pf1800.frame_columns()); zeros and no columns in a dry run."""
     import numpy as np
 
-    _, (_, g0, b0) = DEFAULT_LEVELS[16]
     levels, columns = [], {}
     for channel, name in enumerate("RGB"):
         levels.append(scanner.open_level(channel) or 0.0)
         columns[name] = scanner.open_columns
-    frame = scanner.scan(CAL_LINES, CAL_DARK_AT, (15, 15, 15), (160, g0, b0), 0.0, depth=16, grey=True, channel=0)
+    ch = scanner.channel
+    frame = scanner.scan(CAL_LINES, CAL_DARK_AT, (15, 15, 15), channel_offsets(160, ch), 0.0, depth=16, grey=True,
+                         channel=ch)
     levels.append(float(np.median(np.frombuffer(b"".join(frame.lines), "<u2"))) if frame.lines else 0.0)
     columns["dark"] = frame_columns(frame) if frame.lines else None
     return tuple(levels), columns
@@ -180,9 +190,13 @@ class RollSession:
         self.calibration = None
         self.done = 0  # frames (not proofs) handed to on_frame
         self.frame_line = LINE_PERIOD  # the frame scans' line period: a strip's, once its gain is picked for it
-        self.black = {"offsets": None, "slope": None}  # the red offset kept at BLACK_TARGET (strips, see pf1800.black_offset())
+        self.black = {"offsets": None, "slope": None}  # the offset kept at BLACK_TARGET (strips, see pf1800.black_offset())
         # open light at frame 1, this frame's scale (pf1800.OPEN_PERCENTILE), and the falloff gain from frame 1's reading
         self.sag = {"on": False, "first": None, "scale": 1.0, "flat": None, "reads": []}  # reads: (frame n, level)
+        self.channel = opts.channel if opts.grey else GREY_CHANNEL
+        scanner.channel = self.channel  # the scanner's grey scans, open light, black offset and focus score read it
+        if self.channel not in MEASURED_CHANNELS:
+            log(f"grey scans in {CHANNEL_NAMES[self.channel]}: its response curve and gain table are red's until measured")
 
     def prepare(self):
         """Before the first frame: a slide's autofocus (a strip focuses on its first frame, once it is aligned), the lamp,
@@ -222,8 +236,7 @@ class RollSession:
             found = scanner.black_offset(self.gains, ALIGN_SCAN[1])
             if found is not None:
                 code, slope = found
-                _, (_, g0, b0) = DEFAULT_LEVELS[16]
-                self.black.update(offsets=(code, g0, b0), slope=slope)
+                self.black.update(offsets=channel_offsets(code, self.channel), slope=slope)
         self.sag["on"] = opts.sag and plain and opts.depth == 16
 
     def _before(self):
@@ -278,15 +291,15 @@ class RollSession:
                 level = scanner.frame_black(frame)
                 if level is not None:
                     frame.black = level
-                    code, rest = black["offsets"][0], black["offsets"][1:]
+                    code = black["offsets"][self.channel]
                     new = min(max(int(round(code - (BLACK_TARGET - level) / black["slope"])), 0), 255)
                     if new != code:
                         log(f"black level {level:.0f}: offset {code} -> {new}")
-                        black["offsets"] = (new, *rest)
+                        black["offsets"] = channel_offsets(new, self.channel)
             if sag["on"] and frame.lines:
                 frame.scale, frame.flat = sag["scale"], sag["flat"]
             if opts.made_linear and frame.lines and use is not None:  # the bend is undone at the level before the gain
-                frame.linear = grey_gain_factor(use[0])
+                frame.linear = grey_gain_factor(use[0], self.channel)
             return frame
 
         frame = full_scan(warmup)
@@ -469,6 +482,9 @@ def main(argv=None):
     ap.add_argument("--no-sag", action="store_true",
                     help="strip: do not read open light before each frame to scale it to frame 1's level (the lamp "
                          "sags about 14 %% along a roll; the reading takes a few seconds a frame)")
+    ap.add_argument("--channel", choices=CHANNEL_NAMES, default=CHANNEL_NAMES[GREY_CHANNEL],
+                    help=f"grey scans: the colour read (default {CHANNEL_NAMES[GREY_CHANNEL]}; the alignment reads red "
+                         "whatever this is; blue's levels are red's, unmeasured)")
     ap.add_argument("--dry-run", action="store_true", help="print the transfers, send nothing")
     ap.add_argument("--yes", action="store_true", help="do not wait for Enter before moving")
     args = ap.parse_args(argv)
@@ -479,7 +495,7 @@ def main(argv=None):
                        autofocus=args.autofocus, focus=args.focus, flatfield=args.flatfield, proof=args.proof,
                        sag=not args.no_sag, sag_every=max(1, args.sag_every), predict=not args.no_predict, line=args.line,
                        falloff=not args.no_falloff, settle=not args.no_settle,
-                       linear=not args.no_linear)
+                       linear=not args.no_linear, channel=CHANNEL_NAMES.index(args.channel))
     try:
         opts.check()
     except ValueError as e:
@@ -542,7 +558,7 @@ def main(argv=None):
                     drain()
                     (r, g, b, dark), columns = monitor_reading(scanner)
                     line = (f"{phase} {(time.time() - t0) / 60:7.2f} min  after frame {n:2d}  open R {r:6.0f} G {g:6.0f} "
-                            f"B {b:6.0f}  dark R {dark:6.0f}")
+                            f"B {b:6.0f}  dark {'RGB'[scanner.channel]} {dark:6.0f}")
                     print(line)
                     monitor.write(line + "\n")
                     monitor.flush()

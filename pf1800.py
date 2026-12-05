@@ -140,9 +140,11 @@ FALLOFF_SMOOTH, FALLOFF_MOST = 41, 1.3
 # the frame was scanned. warm_lamp() reads open light every LAMP_EVERY seconds until it rises less than LAMP_SETTLE in one
 # interval, or LAMP_MOST seconds have passed.
 LAMP_EVERY, LAMP_SETTLE, LAMP_MOST = 20.0, 0.003, 360.0
-GREY_CHANNEL = 0  # the colour the mono front end samples (0 red, 1 green, 2 blue). Red, as the alignment scan and the
-# autofocus metric read: red and green focus several lens units apart, so a green frame was scanned off focus (probe51).
-# Green would read 1.11 times as much at the same gain; the vendor's default mono channel is green
+GREY_CHANNEL = 1  # the colour the mono front end samples (0 red, 1 green, 2 blue) unless a scan asks for another
+# (PF1800.channel, ScanOptions.channel). Green (since 0.2.9; red before): it reads 1.15 times red's open light and gave
+# about 15 % more signal to noise at equal sharpness on a test target (ch2), its levels are measured (below), and it held
+# on dense negatives (gs1, gs3); the vendor's default mono channel is green too. The alignment scan stays red
+# (ALIGN_CHANNEL) whatever the frame scans read: the gap finder and ALIGN_SCALE are built on it.
 GREY_GAIN_STEPS = ((0, 1.0), (2, 2.06), (4, 2.9), (8, 4.5), (15, 6.3))  # front-end gain code -> relative level (probe49
 # --gain; code 2 first from seven strip frames scanned at 15 seconds after their proof at 2, 2.14, then measured directly:
 # a wedge scanned at gains 2 and 4 at one line (vtt8, vtt2) reads 0.711 as much at 2 once the lamp is allowed for, 2.06;
@@ -150,6 +152,23 @@ GREY_GAIN_STEPS = ((0, 1.0), (2, 2.06), (4, 2.9), (8, 4.5), (15, 6.3))  # front-
 # before the gain through this table, so an error here moves where the response curve is read)
 GREY_TARGET = 46000  # grey scans: open light in the lit calibration window is kept under this; the open gate reads about
 # 1.25 times brighter (roll17), so an empty gate or clear film stays under full scale with a little margin for the lamp
+# The levels, per mono colour (0 red, 1 green, 2 blue): the response's bend (RESPONSE_K, RESPONSE_P, RESPONSE_TOP), the
+# gain table (GREY_GAIN_STEPS) and ALIGN_SCALE, which relates a frame in that colour to the red alignment scan.
+# Green (gl4: the test target's wedges at gain 4 and five lines, 0xCB to 0x90, red and green in turn in one load): its
+# gain table is red's within 2 % at gains 2 to 15 (gg1), and it bends at a lower level, by one factor: K 0.895 of red's
+# at RESPONSE_P (0.948 with the exponent free, 2.91 for both), so RESPONSE_K and RESPONSE_TOP times 0.895. Its
+# ALIGN_SCALE, 1.16, is measured on linear green frames (gs1: 1.04 to 1.165 frame by frame, frame 1, the one that
+# picks the strip's gain, 1.165), the worst case as red's is (red frames read 0.84 to 1.07 against red's 1.05 in
+# warmA and warmB). Green's autofocus score peaks where green is sharpest (+3 to +6, gf2, gs1). Blue is red's
+# (MEASURED_CHANNELS), and keeps red's ALIGN_SCALE, above its own (blue's open light is 0.92 of red's).
+GREEN_BEND = 0.895
+CHANNEL_RESPONSE = {0: (RESPONSE_K, RESPONSE_P, RESPONSE_TOP),
+                    1: (RESPONSE_K * GREEN_BEND, RESPONSE_P, RESPONSE_TOP * GREEN_BEND),
+                    2: (RESPONSE_K, RESPONSE_P, RESPONSE_TOP)}
+CHANNEL_GAIN_STEPS = {c: GREY_GAIN_STEPS for c in (0, 1, 2)}
+ALIGN_SCALES = {0: ALIGN_SCALE, 1: 1.16, 2: ALIGN_SCALE}
+MEASURED_CHANNELS = (0, 1)  # whose response curve, gain table and ALIGN_SCALE are measured
+CHANNEL_NAMES = ("red", "green", "blue")
 
 # Film strips (probe40 to probe45). The film runs along the CCD line; feeding forward (into the scanner, toward the exit
 # slot) moves the picture toward CCD pixel 0. MCU commands: 2 / 6 a coarse unit forward / back (about 312 to 340 px, it
@@ -333,9 +352,10 @@ class Frame:
     """The raw lines of one scan (PIXELS x RGB samples each, or PIXELS grey samples when `channels` is 1, as read; 8 bits,
     or 16 bits little-endian when depth is 16) with the vendor's post-processing."""
 
-    def __init__(self, lines, depth=8, levels=None, channels=3, step=1):
+    def __init__(self, lines, depth=8, levels=None, channels=3, step=1, channel=None):
         self.lines, self.depth, self.levels = lines, depth, levels  # levels: the (gains, offsets) it was scanned with
         self.channels = channels
+        self.channel = channel  # a grey frame's mono colour (0 red, 1 green, 2 blue); None for colour, or unknown (red)
         self.step = step  # CCD pixels per sample: 1 at 1800 dpi, PROOF_STEP at 300 dpi
         self.dpi = 1800 // step
         self.black = 0  # 16-bit grey: subtracted from every sample by aligned() (the measured black level, see BLACK_TARGET)
@@ -366,7 +386,7 @@ class Frame:
                     if self.scale != 1.0 or self.flat is not None or self.linear:
                         gain = self.scale if self.flat is None else self.scale * self.flat
                         if self.linear:
-                            gain = gain * linear_gain(v / self.linear)
+                            gain = gain * linear_gain(v / self.linear, self.channel or 0)
                         v = np.minimum(np.rint(v * gain), 65535).astype(np.uint16)
                     out.append(array("H", v.tobytes()))
                 rows = out
@@ -606,20 +626,33 @@ def falloff_gain(columns):
     return gain
 
 
-def linear_gain(level):
-    """What undoes the response's bend at `level`, the reading before the gain (a number or a numpy array): 1 over
-    1 - (level / RESPONSE_K) ^ RESPONSE_P, held at its RESPONSE_TOP value above that."""
+def linear_gain(level, channel=GREY_CHANNEL):
+    """What undoes the response's bend at `level`, the reading before the gain (a number or a numpy array), in mono colour
+    `channel`: 1 over 1 - (level / RESPONSE_K) ^ RESPONSE_P, held at its RESPONSE_TOP value above that (CHANNEL_RESPONSE)."""
     import numpy as np
 
-    return 1.0 / (1.0 - (np.clip(level, 0.0, RESPONSE_TOP) / RESPONSE_K) ** RESPONSE_P)
+    k, p, top = CHANNEL_RESPONSE[channel]
+    return 1.0 / (1.0 - (np.clip(level, 0.0, top) / k) ** p)
 
 
-def grey_gain_factor(code):
-    """The relative level of front-end gain `code` against code 0, interpolated between the measured GREY_GAIN_STEPS."""
-    for (c0, f0), (c1, f1) in zip(GREY_GAIN_STEPS, GREY_GAIN_STEPS[1:]):
+def grey_gain_factor(code, channel=GREY_CHANNEL):
+    """The relative level of front-end gain `code` against code 0 in mono colour `channel`, interpolated between the
+    measured steps (CHANNEL_GAIN_STEPS, red's GREY_GAIN_STEPS)."""
+    steps = CHANNEL_GAIN_STEPS[channel]
+    for (c0, f0), (c1, f1) in zip(steps, steps[1:]):
         if c0 <= code <= c1:
             return f0 + (f1 - f0) * (code - c0) / (c1 - c0)
     raise ValueError(f"gain code {code} outside 0..15")
+
+
+def channel_offsets(code, channel=GREY_CHANNEL):
+    """The 16-bit front-end offsets (R, G, B) that put offset `code` on a mono scan of colour `channel`: red's register for
+    red, the others at their defaults (as black_offset() always set them); every register for green or blue, since which
+    one the mono front end takes for those is not known (ch2 set all three, and each colour's black followed its code)."""
+    if channel == 0:
+        _, (_, g0, b0) = DEFAULT_LEVELS[16]
+        return (code, g0, b0)
+    return (code,) * 3
 
 
 def tiff_bytes(rows, width, depth, dpi=1800, channels=3):
@@ -1143,6 +1176,8 @@ class PF1800:
         self._rest_holes = None  # the last hole read, while the film has not moved since (mcu_command() clears it)
         self.speed = SPEED  # byte of register 0x88 for carriage moves (probe_move_speed.py tries others)
         self.line = LINE_PERIOD  # byte of registers 0x88 and 0xC6 for scans (scan_frames() lengthens a strip's frames)
+        self.channel = GREY_CHANNEL  # the colour grey scans, open light, the black offset and the focus score read (the
+        # alignment scan reads ALIGN_CHANNEL whatever this is); RollSession sets it from ScanOptions.channel
         self.lamp_is_on = False
         self.lamp_level = LAMP_LEVEL  # first byte of SetLamp (register 0x8D, bank 0x20); the vendor's lamp calibration lowers it
         self.lens_used = False
@@ -1586,8 +1621,7 @@ class PF1800:
     def autofocus(self, position, start=0, step=5, count=16, reads=2, more=0):
         """Quick autofocus in the vendor's manner (stationary lines, one lens step between them, keep the
         sharpest): at `position` steps past the reference edge, lens home, then `count` lens positions start, start + step,
-        ...; at each, `reads` stationary 8-bit lines of the whole CCD and their lateral sharpness (red, normalised gradient
-        energy); while the last position is the sharpest, up to `more` further positions. Sets and returns `self.focus`
+        ...; at each, `reads` stationary 8-bit lines of the whole CCD and their lateral sharpness (_focus_score()); while the last position is the sharpest, up to `more` further positions. Sets and returns `self.focus`
         (lens units from home, refined by a parabola through the best three) and leaves the lens there. Takes about 10 s.
         The position must hold picture detail (the middle of a frame)."""
         if self.position is None:
@@ -1624,18 +1658,18 @@ class PF1800:
         return focus
 
     def _focus_score(self, reads=2):
-        """The lateral sharpness of `reads` stationary 8-bit lines of the whole CCD where the carriage stands (red,
-        normalised gradient energy, their mean); None when a line is not read (a dry run). Leaves the chip set up for
-        stationary reads: safe_initial_chip() follows."""
+        """The lateral sharpness of `reads` stationary 8-bit lines of the whole CCD where the carriage stands (the colour the
+        frame scans read, `channel`, normalised gradient energy, their mean: red and green focus apart, probe51); None when
+        a line is not read (a dry run). Leaves the chip set up for stationary reads: safe_initial_chip() follows."""
         self._setup_stationary()
         lines = [self._read_stationary(n > 0) for n in range(reads)]
         if any(line is None for line in lines):
             return None
         score = 0.0
         for line in lines:
-            red = line[3 * (CROP + 200) : 3 * (PIXELS - 200) : 3]
-            mean = sum(red) / len(red)
-            score += sum((b - a) ** 2 for a, b in zip(red, red[1:])) / len(red) / max(1.0, mean) ** 2 * 1e4
+            plane = line[3 * (CROP + 200) + self.channel : 3 * (PIXELS - 200) : 3]
+            mean = sum(plane) / len(plane)
+            score += sum((b - a) ** 2 for a, b in zip(plane, plane[1:])) / len(plane) / max(1.0, mean) ** 2 * 1e4
         return score / reads
 
     def _setup_stationary(self):
@@ -1728,9 +1762,9 @@ class PF1800:
         self.set_auto_scan(depth, grey, channel, step)
 
     def scan(self, lines=1800, approach=1550, gains=None, offsets=None, warmup=10.0, progress=None, depth=8, grey=False,
-             channel=GREY_CHANNEL, step=1):
+             channel=None, step=1):
         """Lamp on, reference, move to `approach`, then `lines` motor-driven lines of 8 or 16 bits per sample (`depth`); with
-        `grey` single-channel lines of the `channel` colour (16-bit 98 lines/s against 48 for 16-bit colour, 8-bit 148
+        `grey` single-channel lines of the `channel` colour (None: self.channel; 16-bit 98 lines/s against 48 for 16-bit colour, 8-bit 148
         against 74; the level is about a third of colour at the same gain, see grey_gain()). Returns a Frame; the carriage
         is left `lines * step + 2` steps further on (park() or close() brings it home). `step` PROOF_STEP is the 300 dpi proof
         scan (grey only): every 6th pixel, 6 motor steps per line."""
@@ -1738,6 +1772,7 @@ class PF1800:
             raise ScannerError(f"step must be 1, or {PROOF_STEP} for an 8-bit grey proof scan")
         if depth not in (8, 16):
             raise ScannerError("depth must be 8 or 16")
+        channel = self.channel if channel is None else channel
         gains = gains or DEFAULT_LEVELS[depth][0]
         offsets = offsets or DEFAULT_LEVELS[depth][1]
         line_bytes = scan_pixels(step) * (depth // 8 if grey else 6 if depth == 16 else 3)
@@ -1774,7 +1809,7 @@ class PF1800:
         self.safe_initial_chip()  # StopAutoScan
         self.position += lines * step + 2
         if self.dry_run:
-            return Frame([], depth, (gains, offsets), 1 if grey else 3, step)
+            return Frame([], depth, (gains, offsets), 1 if grey else 3, step, channel if grey else None)
         if step > 1:
             self.last_stream = bytes(stream)  # the proof stream as read, for working out its line layout
             got = sync_proof_lines(stream, lines)
@@ -1785,7 +1820,7 @@ class PF1800:
         else:
             got = [bytes(stream[i * line_bytes : (i + 1) * line_bytes]) for i in range(lines)]
         self.log(f"{lines} lines in {sizes} transfers, {time.time() - t0:.1f} s")
-        return Frame(got, depth, (gains, offsets), 1 if grey else 3, step)
+        return Frame(got, depth, (gains, offsets), 1 if grey else 3, step, channel if grey else None)
 
     def calibrate(self, depth=16, gains=None, offsets=None, warmup=10.0, grey=False):
         """Flat-field references for host-side correction: CAL_LINES motor-driven lines in the lit calibration window
@@ -1820,8 +1855,8 @@ class PF1800:
             return 0
         self.log(f"grey open light at gain 0: {level:.0f}")
         for _ in range(3):
-            pick = max((c for c in range(16) if level * grey_gain_factor(c) / grey_gain_factor(code) <= GREY_TARGET),
-                       default=0)
+            pick = max((c for c in range(16) if level * grey_gain_factor(c, self.channel)
+                        / grey_gain_factor(code, self.channel) <= GREY_TARGET), default=0)
             if pick == code:
                 break
             code, level = pick, self._open_light(pick)
@@ -1844,10 +1879,11 @@ class PF1800:
         import numpy as np
 
         base = float(np.percentile(np.frombuffer(b"".join(proof.aligned()), "u1"), 99.5)) * 257
-        unit = base * PROOF_SCALE / grey_gain_factor(PROOF_GAIN)  # the expected 1800 dpi level per unit of gain factor
-        unit *= float(linear_gain(unit)) if linear else 1.0
-        pick = max((c for c in range(16) if unit * grey_gain_factor(c) <= PROOF_TARGET), default=0)
-        self.log(f"proof: brightest {base:.0f} at gain {PROOF_GAIN}; gain {pick}, {unit * grey_gain_factor(pick):.0f} "
+        ch = self.channel  # the proof is read in the frames' colour (proof_frame())
+        unit = base * PROOF_SCALE / grey_gain_factor(PROOF_GAIN, ch)  # the expected 1800 dpi level per unit of gain factor
+        unit *= float(linear_gain(unit, ch)) if linear else 1.0
+        pick = max((c for c in range(16) if unit * grey_gain_factor(c, ch) <= PROOF_TARGET), default=0)
+        self.log(f"proof: brightest {base:.0f} at gain {PROOF_GAIN}; gain {pick}, {unit * grey_gain_factor(pick, ch):.0f} "
                  f"expected at 1800 dpi{' when made linear' if linear else ''}")
         return pick
 
@@ -1879,16 +1915,17 @@ class PF1800:
             level = new
         return level
 
-    def open_level(self, channel=GREY_CHANNEL):
+    def open_level(self, channel=None):
         """Open light in the lit calibration window: the OPEN_PERCENTILE of a 16-bit mono scan of CAL_LINES lines at
-        CAL_OPEN_AT, gain 0, in `channel`. From the home sensor each time (scan() then takes a new reference): the tracked
+        CAL_OPEN_AT, gain 0, in `channel` (None: self.channel). From the home sensor each time (scan() then takes a new reference): the tracked
         position drifts outward by a few steps with each long trip home, and at 100 steps (roll40) the lines run past the
         lit window, so the reading collapses. None in a dry run."""
         import numpy as np
 
         if self.position is not None:
             self.seek_home()
-        frame = self.scan(CAL_LINES, CAL_OPEN_AT, (0, 0, 0), None, 0.0, depth=16, grey=True, channel=channel)
+        frame = self.scan(CAL_LINES, CAL_OPEN_AT, (0, 0, 0), None, 0.0, depth=16, grey=True,
+                          channel=self.channel if channel is None else channel)
         self.open_columns = None
         if self.dry_run or not frame.lines:
             return None
@@ -1896,13 +1933,13 @@ class PF1800:
         return float(np.percentile(np.frombuffer(b"".join(frame.lines), "<u2"), OPEN_PERCENTILE))
 
     def black_offset(self, gains, approach, target=BLACK_TARGET):
-        """(red offset code, counts per code) that puts the black level of 16-bit red grey scans at `gains` at `target`:
-        two short scans (BLACK_LINES) at the BLACK_PROBE codes, a straight line through their black levels. A code whose
-        black level reads 0 (clipped) is left out and probe54's 165 counts per code used. None in a dry run."""
-        _, (_, g0, b0) = DEFAULT_LEVELS[16]
+        """(offset code, counts per code) that puts the black level of 16-bit grey scans of `self.channel` at `gains` at
+        `target` (the offsets as channel_offsets() places the code): two short scans (BLACK_LINES) at the BLACK_PROBE
+        codes, a straight line through their black levels. A code whose black level reads 0 (clipped) is left out and
+        probe54's 165 counts per code used (ch2: red 168, green 170). None in a dry run."""
         levels = {}
         for code in BLACK_PROBE:
-            frame = self.scan(BLACK_LINES, approach, gains, (code, g0, b0), 0.0, depth=16, grey=True)
+            frame = self.scan(BLACK_LINES, approach, gains, channel_offsets(code, self.channel), 0.0, depth=16, grey=True)
             level = self.frame_black(frame)
             if level is None:
                 return None
@@ -1931,16 +1968,18 @@ class PF1800:
         if film.size < samples.size / 2:
             return None
         level = float(np.percentile(film, 99.5))
-        return level, level * 257 * ALIGN_SCALE / grey_gain_factor(ALIGN_GAIN)
+        return level, level * 257 * ALIGN_SCALES[self.channel] / grey_gain_factor(ALIGN_GAIN, ALIGN_CHANNEL)
 
     def strip_line(self, frame, longest=LONG_LINE):
         """The line period byte for a strip's frames from an alignment scan of it: the longest line, up to `longest`, at
         which the film base before the gain (its gain-0 level) stays under BASE_TOP, so thin film is not pushed into the
-        bend at the top of the light's range. LINE_PERIOD when the alignment gives nothing (a dry run)."""
+        bend at the top of the light's range. In a colour that bends sooner (green, GREEN_BEND) the cap scales with its
+        RESPONSE_K, so every colour stops at the same bend (84 % of proportional). LINE_PERIOD when the alignment gives nothing (a dry run)."""
         found = self.align_base(frame)
         if found is None:
             return LINE_PERIOD
-        exposure = min(line_exposure(longest), max(1.0, BASE_TOP / found[1]))
+        top = BASE_TOP * CHANNEL_RESPONSE[self.channel][0] / RESPONSE_K  # the same bend in every colour
+        exposure = min(line_exposure(longest), max(1.0, top / found[1]))
         return min(LINE_PERIOD, max(longest, math.ceil(256 - exposure * (256 - LINE_PERIOD))))
 
     def align_gain(self, frame, exposure=1.0, linear=False):
@@ -1955,10 +1994,11 @@ class PF1800:
             return None
         level, base = found
         unit = base * exposure  # expected 1800 dpi level per unit of gain
-        lift = float(linear_gain(unit)) if linear else 1.0  # Frame.linear raises the film base by this
-        pick = max((c for c in range(16) if unit * lift * grey_gain_factor(c) <= PROOF_TARGET), default=0)
+        ch = self.channel
+        lift = float(linear_gain(unit, ch)) if linear else 1.0  # Frame.linear raises the film base by this
+        pick = max((c for c in range(16) if unit * lift * grey_gain_factor(c, ch) <= PROOF_TARGET), default=0)
         self.log(f"alignment: brightest {level:.0f} at gain {ALIGN_GAIN}; gain {pick}, "
-                 f"{unit * lift * grey_gain_factor(pick):.0f} expected at 1800 dpi"
+                 f"{unit * lift * grey_gain_factor(pick, ch):.0f} expected at 1800 dpi in {CHANNEL_NAMES[ch]}"
                  f"{f' when made linear (x{lift:.3f})' if linear else ''}, {unit:.0f} before the gain")
         return pick
 
